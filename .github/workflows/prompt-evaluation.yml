@@ -1,0 +1,220 @@
+name: Security Prompt Evaluation
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+    paths:
+      - '**/*prompt*.md'
+      - '**/*security*.md'
+      - '**/*agent*.md'
+      - 'agents/**'
+      - 'prompts/**'
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  evaluate-security-prompts:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Checkout prompt-expert-bank
+        uses: actions/checkout@v4
+        with:
+          repository: whichguy/prompt-expert-bank
+          path: ./prompt-expert-bank
+          token: ${{ secrets.GITHUB_TOKEN }}
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+      
+      - name: Install dependencies
+        run: |
+          cd prompt-expert-bank
+          if [ ! -f package.json ]; then
+            npm init -y
+          fi
+          npm install @anthropic-ai/sdk@0.24.0 @octokit/rest@19.0.0 @actions/core@1.10.0 @actions/github@5.1.1
+      
+      - name: Run Security Expert Evaluation
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          cd prompt-expert-bank
+          
+          # Create evaluation script
+          cat > evaluate-security.js << 'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const { Anthropic } = require('@anthropic-ai/sdk');
+          const { Octokit } = require('@octokit/rest');
+          
+          const [OWNER, REPO] = process.env.REPOSITORY.split('/');
+          const PR_NUMBER = parseInt(process.env.PR_NUMBER);
+          
+          async function evaluateSecurityPrompts() {
+            const octokit = new Octokit({ auth: process.env.GITHUB_TOKEN });
+            const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+            
+            console.log(`🔍 Evaluating security prompts in PR #${PR_NUMBER} for ${OWNER}/${REPO}`);
+            
+            try {
+              // Get PR files
+              const { data: files } = await octokit.pulls.listFiles({
+                owner: OWNER,
+                repo: REPO,
+                pull_number: PR_NUMBER
+              });
+              
+              // Find security/prompt related files
+              const promptFiles = files.filter(f => 
+                (f.filename.includes('prompt') || 
+                 f.filename.includes('security') || 
+                 f.filename.includes('agent')) &&
+                (f.filename.endsWith('.md') || f.filename.endsWith('.txt'))
+              );
+              
+              if (promptFiles.length === 0) {
+                await octokit.issues.createComment({
+                  owner: OWNER,
+                  repo: REPO,
+                  issue_number: PR_NUMBER,
+                  body: '❌ No security prompt files found in this PR'
+                });
+                return;
+              }
+              
+              console.log(`📋 Found ${promptFiles.length} prompt files:`, promptFiles.map(f => f.filename));
+              
+              // Load security expert
+              const securityExpert = require('./experts/security-expert.js');
+              
+              let fullReport = `## 🛡️ Security Prompt Expert Evaluation\n\n`;
+              fullReport += `*Expert: ${securityExpert.name}*\n`;
+              fullReport += `*Timestamp: ${new Date().toISOString()}*\n\n`;
+              
+              let overallRecommendation = 'APPROVE';
+              let totalImprovement = 0;
+              
+              // Process each file
+              for (const file of promptFiles) {
+                console.log(`\n🔍 Evaluating: ${file.filename}`);
+                
+                fullReport += `## 📄 File: ${file.filename}\n\n`;
+                fullReport += `### Change Summary\n`;
+                fullReport += `- **Status**: ${file.status}\n`;
+                fullReport += `- **Lines changed**: +${file.additions} -${file.deletions}\n\n`;
+                
+                // Get file content
+                let oldContent = '';
+                let newContent = '';
+                
+                // Get new content
+                try {
+                  const { data: newData } = await octokit.repos.getContent({
+                    owner: OWNER,
+                    repo: REPO,
+                    path: file.filename,
+                    ref: `refs/pull/${PR_NUMBER}/head`
+                  });
+                  newContent = Buffer.from(newData.content, 'base64').toString('utf-8');
+                } catch (error) {
+                  console.log(`Could not fetch new content for ${file.filename}:`, error.message);
+                  continue;
+                }
+                
+                // Get old content (base branch)
+                if (file.status !== 'added') {
+                  try {
+                    const { data: oldData } = await octokit.repos.getContent({
+                      owner: OWNER,
+                      repo: REPO,
+                      path: file.filename,
+                      ref: 'main'
+                    });
+                    oldContent = Buffer.from(oldData.content, 'base64').toString('utf-8');
+                  } catch (error) {
+                    console.log(`Could not fetch old content for ${file.filename}:`, error.message);
+                  }
+                }
+                
+                console.log(`📝 Content lengths - Old: ${oldContent.length}, New: ${newContent.length}`);
+                
+                // Run security expert evaluation
+                const evaluation = await securityExpert.evaluatePrompts(oldContent, newContent, anthropic);
+                
+                console.log(`📊 Evaluation complete - Score improvement: ${evaluation.improvement?.toFixed(1)}%`);
+                
+                // Add results to report
+                fullReport += evaluation.report || '### Evaluation Results\n\nNo detailed report provided.\n\n';
+                
+                if (evaluation.recommendation === 'REQUEST_CHANGES') {
+                  overallRecommendation = 'REQUEST_CHANGES';
+                }
+                
+                if (evaluation.improvement !== undefined) {
+                  totalImprovement += evaluation.improvement;
+                }
+              }
+              
+              // Add final recommendation
+              fullReport += `## 🎯 Final Recommendation\n\n`;
+              
+              if (overallRecommendation === 'APPROVE' && totalImprovement > 0) {
+                fullReport += `### ✅ APPROVE\n\n`;
+                fullReport += `The security prompt changes improve effectiveness by ${totalImprovement.toFixed(1)}%.\n\n`;
+                fullReport += `**Ready to merge** ✅`;
+              } else if (overallRecommendation === 'REQUEST_CHANGES') {
+                fullReport += `### ❌ REQUEST CHANGES\n\n`;
+                fullReport += `The security prompt changes need improvement before merging.\n\n`;
+                fullReport += `**Needs revision** ❌`;
+              } else {
+                fullReport += `### ⚠️ NEUTRAL\n\n`;
+                fullReport += `The security prompt changes show minimal impact.\n\n`;
+                fullReport += `**Review suggested** ⚠️`;
+              }
+              
+              // Post comprehensive comment
+              await octokit.issues.createComment({
+                owner: OWNER,
+                repo: REPO,
+                issue_number: PR_NUMBER,
+                body: fullReport
+              });
+              
+              console.log('✅ Security prompt evaluation completed successfully');
+              
+            } catch (error) {
+              console.error('❌ Security prompt evaluation failed:', error);
+              
+              await octokit.issues.createComment({
+                owner: OWNER,
+                repo: REPO,
+                issue_number: PR_NUMBER,
+                body: `❌ Security prompt evaluation failed: ${error.message}\n\nPlease check the workflow logs for details.`
+              });
+              
+              throw error;
+            }
+          }
+          
+          evaluateSecurityPrompts().catch(err => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
+          
+          # Run the evaluation
+          node evaluate-security.js
